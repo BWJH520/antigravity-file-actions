@@ -1,0 +1,14 @@
+# Dependencies
+web/node_modules/
+
+# Build outputs & packaged archives (attached via GitHub Releases)
+bin/
+ui/
+dist/
+*.exe
+*.zip
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
