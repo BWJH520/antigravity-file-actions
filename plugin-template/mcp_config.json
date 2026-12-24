@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "file_actions": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/c",
+        "${PLUGIN_ROOT}\\bin\\file-actions-server.exe"
+      ]
+    }
+  }
+}
