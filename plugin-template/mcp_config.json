@@ -6,7 +6,10 @@
         "/d",
         "/c",
         "${PLUGIN_ROOT}\\bin\\file-actions-server.exe"
-      ]
+      ],
+      "env": {
+        "FILE_ACTIONS_DATA_DIR": "${PLUGIN_DATA}"
+      }
     }
   }
 }

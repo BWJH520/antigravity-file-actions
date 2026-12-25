@@ -67,6 +67,34 @@ namespace FileActionsServer
         private static Form _activeOwner;
         private static bool _visualStylesEnabled;
 
+        public static void CloseActiveMenu()
+        {
+            Form prev = null;
+            lock (MenuLock)
+            {
+                prev = _activeOwner;
+            }
+            if (prev != null && !prev.IsDisposed && prev.IsHandleCreated)
+            {
+                try
+                {
+                    prev.BeginInvoke(new Action(delegate
+                    {
+                        try
+                        {
+                            if (!prev.IsDisposed) prev.Close();
+                        }
+                        catch
+                        {
+                        }
+                    }));
+                }
+                catch
+                {
+                }
+            }
+        }
+
         public static bool ApplyModernFrame(IntPtr hwnd, bool isDark)
         {
             if (hwnd == IntPtr.Zero) return false;
@@ -165,33 +193,9 @@ namespace FileActionsServer
                    ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
         }
 
-        public static string ShowMenu(bool isDark, bool isDirectory, bool exists, bool isTextCopyable)
+        public static string ShowMenu(bool isDark, bool isDirectory, bool exists, bool isTextCopyable, string headerText)
         {
-            // Close any previously open native menu cleanly so rapid right-clicks never stack.
-            Form prev = null;
-            lock (MenuLock)
-            {
-                prev = _activeOwner;
-            }
-            if (prev != null && !prev.IsDisposed && prev.IsHandleCreated)
-            {
-                try
-                {
-                    prev.BeginInvoke(new Action(delegate
-                    {
-                        try
-                        {
-                            if (!prev.IsDisposed) prev.Close();
-                        }
-                        catch
-                        {
-                        }
-                    }));
-                }
-                catch
-                {
-                }
-            }
+            CloseActiveMenu();
 
             string selectedAction = null;
             Point clickCursor = Cursor.Position;
@@ -224,21 +228,22 @@ namespace FileActionsServer
                     owner.Opacity = 0;
                     owner.TopMost = true;
 
-                    // Create handle at clickCursor so GetDpiForWindow reads the exact monitor DPI.
                     owner.CreateControl();
                     IntPtr dummy = owner.Handle;
                     float dpi = GetMonitorDpiScale(dummy);
 
                     int padX = (int)Math.Round(4f * dpi);
                     int padY = (int)Math.Round(5f * dpi);
+                    int headerH = (int)Math.Round(28f * dpi);
                     int itemH = (int)Math.Round(32f * dpi);
                     int sepH = (int)Math.Round(9f * dpi);
                     int textLeft = (int)Math.Round(34f * dpi);
                     int rightPad = (int)Math.Round(16f * dpi);
-                    int minItemW = (int)Math.Round(196f * dpi);
+                    int minItemW = (int)Math.Round(216f * dpi);
+                    int maxItemW = (int)Math.Round(300f * dpi);
 
-                    // Pin pixel font size to exact monitor DPI scale so text never double-scales across monitors.
                     using (Font menuFont = new Font("Microsoft YaHei UI", 12.5f * dpi, FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (Font headerFont = new Font("Microsoft YaHei UI", 11.2f * dpi, FontStyle.Regular, GraphicsUnit.Pixel))
                     using (ContextMenuStrip menu = new ContextMenuStrip())
                     using (System.Windows.Forms.Timer watchTimer = new System.Windows.Forms.Timer())
                     {
@@ -265,6 +270,19 @@ namespace FileActionsServer
 
                         List<ToolStripMenuItem> actionItems = new List<ToolStripMenuItem>();
                         List<ToolStripSeparator> seps = new List<ToolStripSeparator>();
+                        ToolStripMenuItem headerItem = null;
+
+                        if (!string.IsNullOrEmpty(headerText))
+                        {
+                            headerItem = MakeItem(headerText, "Header", false, headerFont, null);
+                            menu.Items.Add(headerItem);
+
+                            ToolStripSeparator hSep = new ToolStripSeparator();
+                            hSep.AutoSize = false;
+                            hSep.Margin = Padding.Empty;
+                            seps.Add(hSep);
+                            menu.Items.Add(hSep);
+                        }
 
                         actionItems.Add(MakeItem(
                             isDirectory ? "打开文件夹" : "打开文件（默认程序）",
@@ -305,8 +323,9 @@ namespace FileActionsServer
                         menu.Items.Add(actionItems[actionItems.Count - 1]);
                         actionItems.Add(MakeItem("在资源管理器中打开", "reveal", exists, menuFont, onClick));
                         menu.Items.Add(actionItems[actionItems.Count - 1]);
+                        actionItems.Add(MakeItem("在终端中打开目录", "open_terminal", exists, menuFont, onClick));
+                        menu.Items.Add(actionItems[actionItems.Count - 1]);
 
-                        // Compute uniform explicit size for every item and separator to guarantee exact alignment.
                         int maxW = minItemW;
                         for (int i = 0; i < actionItems.Count; i++)
                         {
@@ -317,6 +336,12 @@ namespace FileActionsServer
                                 TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                             int w = textLeft + textSz.Width + rightPad;
                             if (w > maxW) maxW = w;
+                        }
+                        if (maxW > maxItemW) maxW = maxItemW;
+
+                        if (headerItem != null)
+                        {
+                            headerItem.Size = new Size(maxW, headerH);
                         }
                         for (int i = 0; i < actionItems.Count; i++)
                         {
@@ -361,7 +386,6 @@ namespace FileActionsServer
                             bool anyDown = IsAnyMouseButtonDown();
                             if (!armed)
                             {
-                                // Arm only after the opening click is released and a brief grace window passes.
                                 if (!anyDown && openWatch.ElapsedMilliseconds >= 80)
                                 {
                                     armed = true;
@@ -503,7 +527,10 @@ namespace FileActionsServer
             item.Font = font;
             item.Margin = Padding.Empty;
             item.Padding = Padding.Empty;
-            item.Click += onClick;
+            if (onClick != null)
+            {
+                item.Click += onClick;
+            }
             return item;
         }
 
@@ -540,6 +567,11 @@ namespace FileActionsServer
             get { return _isDark ? Color.FromArgb(30, 33, 40) : Color.FromArgb(255, 255, 255); }
         }
 
+        private Color HeaderPillColor
+        {
+            get { return _isDark ? Color.FromArgb(38, 43, 54) : Color.FromArgb(241, 245, 249); }
+        }
+
         private Color BorderColor
         {
             get { return _isDark ? Color.FromArgb(62, 71, 90) : Color.FromArgb(208, 217, 230); }
@@ -558,6 +590,11 @@ namespace FileActionsServer
         private Color TextColor
         {
             get { return _isDark ? Color.FromArgb(238, 241, 245) : Color.FromArgb(23, 28, 38); }
+        }
+
+        private Color HeaderTextColor
+        {
+            get { return _isDark ? Color.FromArgb(164, 174, 192) : Color.FromArgb(84, 96, 116); }
         }
 
         private Color MutedColor
@@ -585,7 +622,6 @@ namespace FileActionsServer
 
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
         {
-            // Clean uniform background without gray left strip.
         }
 
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
@@ -603,6 +639,21 @@ namespace FileActionsServer
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            string tag = e.Item.Tag as string;
+
+            if (string.Equals(tag, "Header", StringComparison.Ordinal))
+            {
+                float hx = 2f * _dpi;
+                float hy = 1.5f * _dpi;
+                float hr = 5.5f * _dpi;
+                RectangleF hRect = new RectangleF(hx, hy, e.Item.Width - hx * 2f, e.Item.Height - hy * 2f);
+                using (GraphicsPath hp = CreateRoundedRect(hRect, hr))
+                using (SolidBrush hb = new SolidBrush(HeaderPillColor))
+                {
+                    g.FillPath(hb, hp);
+                }
+                return;
+            }
 
             if (e.Item.Enabled && e.Item.Selected)
             {
@@ -619,7 +670,6 @@ namespace FileActionsServer
                 }
             }
 
-            string tag = e.Item.Tag as string;
             if (!string.IsNullOrEmpty(tag))
             {
                 Color iconColor = !e.Item.Enabled
@@ -635,9 +685,23 @@ namespace FileActionsServer
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            e.TextColor = e.Item.Enabled ? TextColor : DisabledColor;
+            string tag = e.Item.Tag as string;
 
-            // Explicit full-height rectangle placed cleanly right of the icon column.
+            if (string.Equals(tag, "Header", StringComparison.Ordinal))
+            {
+                int hPadX = (int)Math.Round(10f * _dpi);
+                Rectangle hRect = new Rectangle(hPadX, 0, Math.Max(1, e.Item.Width - hPadX * 2), e.Item.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    e.Text,
+                    e.TextFont,
+                    hRect,
+                    HeaderTextColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            e.TextColor = e.Item.Enabled ? TextColor : DisabledColor;
             Rectangle textRect = new Rectangle(
                 _textLeft,
                 0,
@@ -755,6 +819,13 @@ namespace FileActionsServer
                         new PointF(x + w * 0.10f, y + h * 0.84f)
                     };
                     g.DrawPolygon(pen, folder);
+                }
+                else if (tag == "open_terminal")
+                {
+                    // Prompt chevron >_
+                    g.DrawLine(pen, x + w * 0.16f, y + h * 0.26f, x + w * 0.48f, y + h * 0.52f);
+                    g.DrawLine(pen, x + w * 0.48f, y + h * 0.52f, x + w * 0.16f, y + h * 0.78f);
+                    g.DrawLine(pen, x + w * 0.54f, y + h * 0.78f, x + w * 0.88f, y + h * 0.78f);
                 }
             }
         }

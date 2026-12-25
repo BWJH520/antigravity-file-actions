@@ -12,3 +12,6 @@ dist/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local promotional drafts (do not publish to repo)
+xhs-promo/

@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,13 +18,17 @@ namespace FileActionsServer
     internal static class Program
     {
         private const string ServerName = "file-actions-server";
-        private const string ServerVersion = "1.1.1";
+        private const string ServerVersion = "1.2.0";
         private const string DefaultProtocolVersion = "2025-03-26";
         private const string AppResourceUri = "ui://file-actions/app.html";
         private const string AppMimeType = "text/html;profile=mcp-app";
-        private const long MaxTextCopyBytes = 2 * 1024 * 1024; // 2 MB
+        private const long MaxTextCopyBytes = 2 * 1024 * 1024;       // 2 MB
+        private const long MaxThumbnailSourceBytes = 15 * 1024 * 1024; // 15 MB
+        private const int MaxHistoryItems = 60;
+        private const int ThumbnailSize = 56;
 
         private static readonly object StdoutLock = new object();
+        private static readonly object HistoryLock = new object();
         private static readonly JavaScriptSerializer Json = CreateSerializer();
 
         [DllImport("user32.dll")]
@@ -43,6 +49,11 @@ namespace FileActionsServer
             ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
             ".cs", ".vb", ".fs", ".java", ".kt", ".go", ".rs", ".py", ".rb", ".php", ".pl",
             ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".sql", ".sh", ".bat", ".cmd", ".ps1", ".reg"
+        };
+
+        private static readonly HashSet<string> ThumbnailExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".png", ".jpg", ".jpeg", ".bmp", ".gif"
         };
 
         private static JavaScriptSerializer CreateSerializer()
@@ -88,18 +99,6 @@ namespace FileActionsServer
             return 0;
         }
 
-        private static void WriteLog(string msg)
-        {
-            try
-            {
-                Console.Error.WriteLine("[file-actions] " + msg);
-                Console.Error.Flush();
-            }
-            catch
-            {
-            }
-        }
-
         private static void EnableDpiAwareness()
         {
             try
@@ -113,6 +112,18 @@ namespace FileActionsServer
             try
             {
                 SetProcessDPIAware();
+            }
+            catch
+            {
+            }
+        }
+
+        private static void WriteLog(string msg)
+        {
+            try
+            {
+                Console.Error.WriteLine("[file-actions] " + msg);
+                Console.Error.Flush();
             }
             catch
             {
@@ -176,11 +187,7 @@ namespace FileActionsServer
             string method = GetString(req, "method");
             Dictionary<string, object> paramsDict = GetDict(req, "params");
 
-            // Ignore JSON-RPC notifications (no id).
-            if (!hasId)
-            {
-                return;
-            }
+            if (!hasId) return;
 
             if (string.IsNullOrEmpty(method))
             {
@@ -282,39 +289,22 @@ namespace FileActionsServer
                 protocolVersion = DefaultProtocolVersion;
             }
 
-            Dictionary<string, object> toolsCap = new Dictionary<string, object>();
-            toolsCap["listChanged"] = false;
-
-            Dictionary<string, object> resourcesCap = new Dictionary<string, object>();
-            resourcesCap["subscribe"] = false;
-            resourcesCap["listChanged"] = false;
-
             Dictionary<string, object> caps = new Dictionary<string, object>();
-            caps["tools"] = toolsCap;
-            caps["resources"] = resourcesCap;
-
-            Dictionary<string, object> serverInfo = new Dictionary<string, object>();
-            serverInfo["name"] = ServerName;
-            serverInfo["version"] = ServerVersion;
+            caps["tools"] = DictOf("listChanged", false);
+            caps["resources"] = DictOf("subscribe", false, "listChanged", false);
 
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["protocolVersion"] = protocolVersion;
             result["capabilities"] = caps;
-            result["serverInfo"] = serverInfo;
+            result["serverInfo"] = DictOf("name", ServerName, "version", ServerVersion);
             return result;
         }
 
         private static Dictionary<string, object> BuildUiResourceMeta()
         {
-            Dictionary<string, object> uiMeta = new Dictionary<string, object>();
-            uiMeta["prefersBorder"] = false;
-
-            Dictionary<string, object> agyMeta = new Dictionary<string, object>();
-            agyMeta["scrollable"] = false;
-
             Dictionary<string, object> meta = new Dictionary<string, object>();
-            meta["ui"] = uiMeta;
-            meta["com.google.antigravity/ui"] = agyMeta;
+            meta["ui"] = DictOf("prefersBorder", false);
+            meta["com.google.antigravity/ui"] = DictOf("scrollable", false);
             return meta;
         }
 
@@ -323,22 +313,17 @@ namespace FileActionsServer
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["uri"] = AppResourceUri;
             res["name"] = "File Actions Card";
-            res["description"] = "Interactive inline file action card with Codex-style context menu.";
+            res["description"] = "Interactive inline file action card and recent files history pane.";
             res["mimeType"] = AppMimeType;
             res["_meta"] = BuildUiResourceMeta();
 
-            Dictionary<string, object> result = new Dictionary<string, object>();
-            result["resources"] = new object[] { res };
-            return result;
+            return DictOf("resources", new object[] { res });
         }
 
         private static string ResolveAppHtmlPath()
         {
             string envPath = Environment.GetEnvironmentVariable("FILE_ACTIONS_APP_HTML");
-            if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath))
-            {
-                return envPath;
-            }
+            if (!string.IsNullOrEmpty(envPath) && File.Exists(envPath)) return envPath;
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             DirectoryInfo parent = Directory.GetParent(baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -379,72 +364,53 @@ namespace FileActionsServer
             item["text"] = html;
             item["_meta"] = BuildUiResourceMeta();
 
-            Dictionary<string, object> result = new Dictionary<string, object>();
-            result["contents"] = new object[] { item };
-            return result;
+            return DictOf("contents", new object[] { item });
         }
 
         private static Dictionary<string, object> BuildReadOnlyAnnotations()
         {
-            Dictionary<string, object> ann = new Dictionary<string, object>();
-            ann["readOnlyHint"] = true;
-            ann["destructiveHint"] = false;
-            ann["idempotentHint"] = true;
-            ann["openWorldHint"] = false;
-            return ann;
+            return DictOf("readOnlyHint", true, "destructiveHint", false, "idempotentHint", true, "openWorldHint", false);
         }
 
         private static Dictionary<string, object> BuildActionAnnotations()
         {
-            Dictionary<string, object> ann = new Dictionary<string, object>();
-            ann["readOnlyHint"] = false;
-            ann["destructiveHint"] = false;
-            ann["idempotentHint"] = false;
-            ann["openWorldHint"] = false;
-            return ann;
+            return DictOf("readOnlyHint", false, "destructiveHint", false, "idempotentHint", false, "openWorldHint", false);
         }
 
         private static Dictionary<string, object> BuildAppOnlyMeta()
         {
-            Dictionary<string, object> ui = new Dictionary<string, object>();
-            ui["visibility"] = new string[] { "app" };
-            Dictionary<string, object> meta = new Dictionary<string, object>();
-            meta["ui"] = ui;
-            return meta;
+            return DictOf("ui", DictOf("visibility", new string[] { "app" }));
         }
 
         private static Dictionary<string, object> BuildInlineUiMeta()
         {
-            Dictionary<string, object> ui = new Dictionary<string, object>();
-            ui["resourceUri"] = AppResourceUri;
+            return DictOf("ui", DictOf("resourceUri", AppResourceUri));
+        }
+
+        private static Dictionary<string, object> BuildHistoryPaneUiMeta()
+        {
+            Dictionary<string, object> entry = DictOf("type", "aux_pane", "title", "File Actions 历史");
             Dictionary<string, object> meta = new Dictionary<string, object>();
-            meta["ui"] = ui;
+            meta["ui"] = DictOf("resourceUri", AppResourceUri);
+            meta["com.google.antigravity/ui"] = DictOf("entrypoints", new object[] { entry });
             return meta;
         }
 
         private static Dictionary<string, object> BuildPathSchema(string description)
         {
-            Dictionary<string, object> pathProp = new Dictionary<string, object>();
-            pathProp["type"] = "string";
-            pathProp["description"] = description;
-
-            Dictionary<string, object> props = new Dictionary<string, object>();
-            props["path"] = pathProp;
-
-            Dictionary<string, object> schema = new Dictionary<string, object>();
-            schema["type"] = "object";
-            schema["properties"] = props;
-            schema["required"] = new string[] { "path" };
-            return schema;
+            return DictOf(
+                "type", "object",
+                "properties", DictOf("path", DictOf("type", "string", "description", description)),
+                "required", new string[] { "path" });
         }
 
-        private static Dictionary<string, object> MakeAppTool(string name, string title, string description, string pathDesc)
+        private static Dictionary<string, object> MakeAppTool(string name, string title, string description, Dictionary<string, object> schema)
         {
             Dictionary<string, object> tool = new Dictionary<string, object>();
             tool["name"] = name;
             tool["title"] = title;
             tool["description"] = description;
-            tool["inputSchema"] = BuildPathSchema(pathDesc);
+            tool["inputSchema"] = schema;
             tool["annotations"] = BuildActionAnnotations();
             tool["_meta"] = BuildAppOnlyMeta();
             return tool;
@@ -460,57 +426,70 @@ namespace FileActionsServer
             fileItemProps["label"] = DictOf("type", "string", "description", "Optional short display title overriding the filename.");
             fileItemProps["description"] = DictOf("type", "string", "description", "Optional concise subtitle or note.");
 
-            Dictionary<string, object> fileItemSchema = new Dictionary<string, object>();
-            fileItemSchema["type"] = "object";
-            fileItemSchema["properties"] = fileItemProps;
-            fileItemSchema["required"] = new string[] { "path" };
+            Dictionary<string, object> fileItemSchema = DictOf(
+                "type", "object",
+                "properties", fileItemProps,
+                "required", new string[] { "path" });
 
             Dictionary<string, object> showProps = new Dictionary<string, object>();
             showProps["title"] = DictOf("type", "string", "description", "Optional card header title.");
             showProps["files"] = DictOf("type", "array", "description", "List of local files or folders to render.", "items", fileItemSchema);
             showProps["path"] = DictOf("type", "string", "description", "Optional shorthand single file path when files array is omitted.");
 
-            Dictionary<string, object> showSchema = new Dictionary<string, object>();
-            showSchema["type"] = "object";
-            showSchema["properties"] = showProps;
-
             Dictionary<string, object> showTool = new Dictionary<string, object>();
             showTool["name"] = "show_file_actions";
             showTool["title"] = "File Actions Card";
-            showTool["description"] = "Render an interactive inline file-action card in chat with one-click Open in Default App, Built-in Preview, Open With, Save As, Copy Path, Copy File/Content, and Reveal in File Explorer actions (plus right-click context menu). Use after creating, modifying, or handing off concrete local files.";
-            showTool["inputSchema"] = showSchema;
+            showTool["description"] = "Render an interactive inline file-action card in chat with image thumbnails, batch Copy All, Open Folder, Refresh, and native Win11 floating right-click menu (Open, Preview, Open With, Save As, Copy Path, Copy Content/File, Reveal in Explorer, Open in Terminal).";
+            showTool["inputSchema"] = DictOf("type", "object", "properties", showProps);
             showTool["annotations"] = BuildReadOnlyAnnotations();
             showTool["_meta"] = BuildInlineUiMeta();
             tools.Add(showTool);
 
-            // 2. App-only backend action tools
-            tools.Add(MakeAppTool("app_open_default", "Open in Default App", "Open a local file or folder with the Windows default application.", "Absolute local path."));
-            tools.Add(MakeAppTool("app_open_with", "Open With Dialog", "Open the Windows Open With picker dialog for a local file.", "Absolute local path."));
-            tools.Add(MakeAppTool("app_reveal_in_explorer", "Reveal in Explorer", "Open Windows File Explorer and select the file (or open the folder).", "Absolute local path."));
-            tools.Add(MakeAppTool("app_save_as", "Save As", "Show a Windows Save As dialog to copy a local file elsewhere.", "Absolute local path."));
-            tools.Add(MakeAppTool("app_copy_path", "Copy Path", "Copy the absolute file path to the Windows clipboard.", "Absolute local path."));
-            tools.Add(MakeAppTool("app_copy_content", "Copy Content", "Copy text file contents or binary file object to the Windows clipboard.", "Absolute local path."));
+            // 2. Side-pane history entrypoint tool: open_recent_files
+            Dictionary<string, object> histTool = new Dictionary<string, object>();
+            histTool["name"] = "open_recent_files";
+            histTool["title"] = "File Actions 历史";
+            histTool["description"] = "Open the recent files history panel in the side pane to search, open, copy, or reveal previously delivered files.";
+            histTool["inputSchema"] = DictOf("type", "object", "properties", new Dictionary<string, object>());
+            histTool["annotations"] = BuildReadOnlyAnnotations();
+            histTool["_meta"] = BuildHistoryPaneUiMeta();
+            tools.Add(histTool);
 
-            Dictionary<string, object> ctxProps = new Dictionary<string, object>();
-            ctxProps["path"] = DictOf("type", "string", "description", "Absolute local path.");
-            ctxProps["theme"] = DictOf("type", "string", "description", "Menu theme: dark or light.");
-            Dictionary<string, object> ctxSchema = new Dictionary<string, object>();
-            ctxSchema["type"] = "object";
-            ctxSchema["properties"] = ctxProps;
-            ctxSchema["required"] = new string[] { "path" };
+            // 3. App-only backend action tools
+            tools.Add(MakeAppTool("app_open_default", "Open in Default App", "Open a local file or folder with the Windows default application.", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_open_with", "Open With Dialog", "Open the Windows Open With picker dialog for a local file.", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_reveal_in_explorer", "Reveal in Explorer", "Open Windows File Explorer and select the file (or open the folder).", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_save_as", "Save As", "Show a Windows Save As dialog to copy a local file elsewhere.", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_copy_path", "Copy Path", "Copy the absolute file path to the Windows clipboard.", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_copy_content", "Copy Content", "Copy text file contents or binary file object to the Windows clipboard.", BuildPathSchema("Absolute local path.")));
+            tools.Add(MakeAppTool("app_open_terminal", "Open in Terminal", "Open Windows Terminal or PowerShell at the file's directory.", BuildPathSchema("Absolute local path.")));
 
-            Dictionary<string, object> ctxMenuTool = new Dictionary<string, object>();
-            ctxMenuTool["name"] = "app_show_context_menu";
-            ctxMenuTool["title"] = "Native Context Menu";
-            ctxMenuTool["description"] = "Show a native Windows 11 rounded floating context menu at the cursor and execute the chosen file action.";
-            ctxMenuTool["inputSchema"] = ctxSchema;
-            ctxMenuTool["annotations"] = BuildActionAnnotations();
-            ctxMenuTool["_meta"] = BuildAppOnlyMeta();
-            tools.Add(ctxMenuTool);
+            Dictionary<string, object> ctxSchema = DictOf(
+                "type", "object",
+                "properties", DictOf(
+                    "path", DictOf("type", "string", "description", "Absolute local path."),
+                    "theme", DictOf("type", "string", "description", "Menu theme: dark or light.")),
+                "required", new string[] { "path" });
+            tools.Add(MakeAppTool("app_show_context_menu", "Native Context Menu", "Show a native Windows 11 rounded floating context menu at the cursor and execute the chosen action.", ctxSchema));
 
-            Dictionary<string, object> result = new Dictionary<string, object>();
-            result["tools"] = tools.ToArray();
-            return result;
+            Dictionary<string, object> copyAllSchema = DictOf(
+                "type", "object",
+                "properties", DictOf("paths", DictOf("type", "array", "items", DictOf("type", "string"), "description", "List of absolute paths.")),
+                "required", new string[] { "paths" });
+            tools.Add(MakeAppTool("app_copy_all_files", "Copy All Files", "Copy multiple file objects to the Windows clipboard for direct pasting.", copyAllSchema));
+
+            Dictionary<string, object> refreshSchema = DictOf(
+                "type", "object",
+                "properties", DictOf(
+                    "paths", DictOf("type", "array", "items", DictOf("type", "string")),
+                    "title", DictOf("type", "string"),
+                    "mode", DictOf("type", "string")));
+            tools.Add(MakeAppTool("app_refresh_files", "Refresh Files", "Re-stat card file metadata or reload history list.", refreshSchema));
+
+            tools.Add(MakeAppTool("app_clear_history", "Clear History", "Clear persisted recent files history.", DictOf("type", "object", "properties", new Dictionary<string, object>())));
+            tools.Add(MakeAppTool("app_close_context_menu", "Close Context Menu", "Close an active native floating context menu if open.", DictOf("type", "object", "properties", new Dictionary<string, object>())));
+
+            return DictOf("tools", tools.ToArray());
         }
 
         private static Dictionary<string, object> HandleToolsCall(Dictionary<string, object> p)
@@ -519,65 +498,145 @@ namespace FileActionsServer
             Dictionary<string, object> args = GetDict(p, "arguments");
             if (args == null) args = new Dictionary<string, object>();
 
-            if (name == "show_file_actions")
-            {
-                return ToolShowFileActions(args);
-            }
-            if (name == "app_open_default")
-            {
-                return ToolOpenDefault(args);
-            }
-            if (name == "app_open_with")
-            {
-                return ToolOpenWith(args);
-            }
-            if (name == "app_reveal_in_explorer")
-            {
-                return ToolRevealInExplorer(args);
-            }
-            if (name == "app_save_as")
-            {
-                return ToolSaveAs(args);
-            }
-            if (name == "app_copy_path")
-            {
-                return ToolCopyPath(args);
-            }
-            if (name == "app_copy_content")
-            {
-                return ToolCopyContent(args);
-            }
-            if (name == "app_show_context_menu")
-            {
-                return ToolShowContextMenu(args);
-            }
+            if (name == "show_file_actions") return ToolShowFileActions(args);
+            if (name == "open_recent_files") return ToolOpenRecentFiles();
+            if (name == "app_open_default") return ToolOpenDefault(args);
+            if (name == "app_open_with") return ToolOpenWith(args);
+            if (name == "app_reveal_in_explorer") return ToolRevealInExplorer(args);
+            if (name == "app_save_as") return ToolSaveAs(args);
+            if (name == "app_copy_path") return ToolCopyPath(args);
+            if (name == "app_copy_content") return ToolCopyContent(args);
+            if (name == "app_copy_all_files") return ToolCopyAllFiles(args);
+            if (name == "app_open_terminal") return ToolOpenTerminal(args);
+            if (name == "app_refresh_files") return ToolRefreshFiles(args);
+            if (name == "app_clear_history") return ToolClearHistory();
+            if (name == "app_close_context_menu") return ToolCloseContextMenu();
+            if (name == "app_show_context_menu") return ToolShowContextMenu(args);
 
             throw new McpProtocolException(-32601, "Unknown tool: " + (name ?? string.Empty));
         }
 
         private static Dictionary<string, object> BuildToolResult(string text, Dictionary<string, object> structured, bool isError)
         {
-            Dictionary<string, object> block = new Dictionary<string, object>();
-            block["type"] = "text";
-            block["text"] = text;
-
+            Dictionary<string, object> block = DictOf("type", "text", "text", text);
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["content"] = new object[] { block };
-            if (structured != null)
-            {
-                result["structuredContent"] = structured;
-            }
-            if (isError)
-            {
-                result["isError"] = true;
-            }
+            if (structured != null) result["structuredContent"] = structured;
+            if (isError) result["isError"] = true;
             return result;
         }
+
+        #region History Persistence
+
+        private static string GetHistoryFilePath()
+        {
+            string dataDir = Environment.GetEnvironmentVariable("FILE_ACTIONS_DATA_DIR");
+            if (string.IsNullOrEmpty(dataDir))
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                dataDir = Path.Combine(localApp, "AntigravityFileActions");
+            }
+            return Path.Combine(dataDir, "history.json");
+        }
+
+        private static List<Dictionary<string, object>> LoadHistoryRaw()
+        {
+            List<Dictionary<string, object>> items = new List<Dictionary<string, object>>();
+            string path = GetHistoryFilePath();
+            if (!File.Exists(path)) return items;
+
+            try
+            {
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                object parsed = Json.DeserializeObject(json);
+                IEnumerable arr = parsed as IEnumerable;
+                if (arr != null && !(parsed is string))
+                {
+                    foreach (object obj in arr)
+                    {
+                        Dictionary<string, object> d = obj as Dictionary<string, object>;
+                        if (d != null && !string.IsNullOrEmpty(GetString(d, "path")))
+                        {
+                            items.Add(d);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return items;
+        }
+
+        private static void SaveHistoryRaw(List<Dictionary<string, object>> items)
+        {
+            try
+            {
+                string path = GetHistoryFilePath();
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                string json = Json.Serialize(items.ToArray());
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void RecordHistory(List<Dictionary<string, object>> entries)
+        {
+            if (entries == null || entries.Count == 0) return;
+
+            lock (HistoryLock)
+            {
+                List<Dictionary<string, object>> history = LoadHistoryRaw();
+                string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+
+                for (int i = entries.Count - 1; i >= 0; i--)
+                {
+                    Dictionary<string, object> e = entries[i];
+                    if (!GetBool(e, "exists")) continue;
+                    string p = GetString(e, "path");
+                    if (string.IsNullOrEmpty(p)) continue;
+
+                    for (int j = history.Count - 1; j >= 0; j--)
+                    {
+                        if (string.Equals(GetString(history[j], "path"), p, StringComparison.OrdinalIgnoreCase))
+                        {
+                            history.RemoveAt(j);
+                        }
+                    }
+
+                    Dictionary<string, object> rec = new Dictionary<string, object>();
+                    rec["path"] = p;
+                    rec["label"] = GetString(e, "label") ?? string.Empty;
+                    rec["description"] = GetString(e, "description") ?? string.Empty;
+                    rec["lastSeen"] = now;
+                    history.Insert(0, rec);
+                }
+
+                if (history.Count > MaxHistoryItems)
+                {
+                    history.RemoveRange(MaxHistoryItems, history.Count - MaxHistoryItems);
+                }
+                SaveHistoryRaw(history);
+            }
+        }
+
+        #endregion
+
+        #region Card & History Tools
 
         private static Dictionary<string, object> ToolShowFileActions(Dictionary<string, object> args)
         {
             string title = GetString(args, "title");
-            List<object> entries = new List<object>();
+            List<Dictionary<string, object>> entries = new List<Dictionary<string, object>>();
             List<string> summaryLines = new List<string>();
 
             object filesObj;
@@ -604,7 +663,7 @@ namespace FileActionsServer
 
                     if (!string.IsNullOrEmpty(rawPath))
                     {
-                        Dictionary<string, object> entry = DescribePath(rawPath, label, description);
+                        Dictionary<string, object> entry = DescribePath(rawPath, label, description, true);
                         entries.Add(entry);
                         summaryLines.Add(FormatSummaryLine(entry));
                     }
@@ -614,13 +673,17 @@ namespace FileActionsServer
             string singlePath = GetString(args, "path");
             if (entries.Count == 0 && !string.IsNullOrEmpty(singlePath))
             {
-                Dictionary<string, object> entry = DescribePath(singlePath, null, null);
+                Dictionary<string, object> entry = DescribePath(singlePath, null, null, true);
                 entries.Add(entry);
                 summaryLines.Add(FormatSummaryLine(entry));
             }
 
+            RecordHistory(entries);
+
             Dictionary<string, object> structured = new Dictionary<string, object>();
+            structured["mode"] = "card";
             structured["title"] = string.IsNullOrEmpty(title) ? (entries.Count > 1 ? "文件操作 (" + entries.Count + ")" : "文件操作") : title;
+            structured["commonDirectory"] = ComputeCommonDirectory(entries);
             structured["files"] = entries.ToArray();
 
             if (entries.Count == 0)
@@ -632,6 +695,118 @@ namespace FileActionsServer
             return BuildToolResult(text, structured, false);
         }
 
+        private static Dictionary<string, object> BuildHistoryPayload()
+        {
+            List<Dictionary<string, object>> raw;
+            lock (HistoryLock)
+            {
+                raw = LoadHistoryRaw();
+            }
+
+            List<Dictionary<string, object>> entries = new List<Dictionary<string, object>>();
+            for (int i = 0; i < raw.Count; i++)
+            {
+                string p = GetString(raw[i], "path");
+                if (string.IsNullOrEmpty(p)) continue;
+                string lbl = GetString(raw[i], "label");
+                string desc = GetString(raw[i], "description");
+                Dictionary<string, object> d = DescribePath(p, lbl, desc, i < 30);
+                d["lastSeen"] = GetString(raw[i], "lastSeen") ?? string.Empty;
+                entries.Add(d);
+            }
+
+            Dictionary<string, object> structured = new Dictionary<string, object>();
+            structured["mode"] = "history";
+            structured["title"] = "最近文件历史";
+            structured["commonDirectory"] = "";
+            structured["files"] = entries.ToArray();
+            return structured;
+        }
+
+        private static Dictionary<string, object> ToolOpenRecentFiles()
+        {
+            Dictionary<string, object> payload = BuildHistoryPayload();
+            object[] files = payload["files"] as object[];
+            int count = files != null ? files.Length : 0;
+            return BuildToolResult("已加载最近文件历史（共 " + count + " 项）。", payload, false);
+        }
+
+        private static Dictionary<string, object> ToolRefreshFiles(Dictionary<string, object> args)
+        {
+            string mode = GetString(args, "mode");
+            if (string.Equals(mode, "history", StringComparison.OrdinalIgnoreCase))
+            {
+                Dictionary<string, object> h = BuildHistoryPayload();
+                return BuildToolResult("已刷新历史记录", h, false);
+            }
+
+            string title = GetString(args, "title");
+            List<Dictionary<string, object>> entries = new List<Dictionary<string, object>>();
+            object pathsObj;
+            if (args.TryGetValue("paths", out pathsObj) && pathsObj is IEnumerable && !(pathsObj is string))
+            {
+                foreach (object raw in (IEnumerable)pathsObj)
+                {
+                    string p = raw != null ? raw.ToString() : null;
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        entries.Add(DescribePath(p, null, null, true));
+                    }
+                }
+            }
+
+            Dictionary<string, object> structured = new Dictionary<string, object>();
+            structured["mode"] = "card";
+            structured["title"] = string.IsNullOrEmpty(title) ? (entries.Count > 1 ? "文件操作 (" + entries.Count + ")" : "文件操作") : title;
+            structured["commonDirectory"] = ComputeCommonDirectory(entries);
+            structured["files"] = entries.ToArray();
+            return BuildToolResult("已刷新文件状态", structured, false);
+        }
+
+        private static Dictionary<string, object> ToolClearHistory()
+        {
+            lock (HistoryLock)
+            {
+                SaveHistoryRaw(new List<Dictionary<string, object>>());
+            }
+            Dictionary<string, object> payload = DictOf(
+                "mode", "history",
+                "title", "最近文件历史",
+                "commonDirectory", "",
+                "files", new object[0],
+                "ok", true,
+                "message", "已清空历史记录");
+            return BuildToolResult("已清空历史记录", payload, false);
+        }
+
+        private static Dictionary<string, object> ToolCloseContextMenu()
+        {
+            NativeFileMenu.CloseActiveMenu();
+            return ActionResponse(true, "", null);
+        }
+
+        private static string ComputeCommonDirectory(List<Dictionary<string, object>> entries)
+        {
+            string common = null;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (!GetBool(entries[i], "exists")) continue;
+                bool isDir = GetBool(entries[i], "isDirectory");
+                string dir = isDir ? GetString(entries[i], "path") : GetString(entries[i], "directory");
+                if (string.IsNullOrEmpty(dir)) return "";
+                dir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (common == null)
+                {
+                    common = dir;
+                }
+                else if (!string.Equals(common, dir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "";
+                }
+            }
+            return common ?? "";
+        }
+
         private static string FormatSummaryLine(Dictionary<string, object> entry)
         {
             bool exists = GetBool(entry, "exists");
@@ -641,7 +816,7 @@ namespace FileActionsServer
             return string.Format("- {0} ({1}) -> {2}", name, exists ? sizeText : "不存在", path);
         }
 
-        private static Dictionary<string, object> DescribePath(string rawPath, string label, string description)
+        private static Dictionary<string, object> DescribePath(string rawPath, string label, string description, bool includeThumbnail)
         {
             string fullPath = NormalizePath(rawPath);
             bool isDir = false;
@@ -691,10 +866,7 @@ namespace FileActionsServer
                 name = Path.GetFileName(trimmedEnd);
                 if (string.IsNullOrEmpty(name)) name = fullPath;
                 dir = Path.GetDirectoryName(trimmedEnd) ?? string.Empty;
-                if (!isDir)
-                {
-                    ext = Path.GetExtension(trimmedEnd) ?? string.Empty;
-                }
+                if (!isDir) ext = Path.GetExtension(trimmedEnd) ?? string.Empty;
             }
             else
             {
@@ -703,6 +875,11 @@ namespace FileActionsServer
 
             string fileType = isDir ? "folder" : ClassifyFileType(ext);
             bool isTextCopyable = !isDir && exists && TextExtensions.Contains(ext) && sizeBytes <= MaxTextCopyBytes;
+            string thumbDataUrl = "";
+            if (includeThumbnail && !isDir && exists && ThumbnailExtensions.Contains(ext) && sizeBytes > 0 && sizeBytes <= MaxThumbnailSourceBytes)
+            {
+                thumbDataUrl = BuildThumbnailDataUrl(fullPath);
+            }
 
             Dictionary<string, object> info = new Dictionary<string, object>();
             info["path"] = fullPath ?? rawPath;
@@ -719,8 +896,81 @@ namespace FileActionsServer
             info["isTextCopyable"] = isTextCopyable;
             info["fileUri"] = ToFileUri(fullPath);
             info["modifiedText"] = modifiedText;
+            if (!string.IsNullOrEmpty(thumbDataUrl))
+            {
+                info["thumbnailDataUrl"] = thumbDataUrl;
+            }
             return info;
         }
+
+        private static string BuildThumbnailDataUrl(string fullPath)
+        {
+            try
+            {
+                byte[] srcBytes = File.ReadAllBytes(fullPath);
+                using (MemoryStream inMs = new MemoryStream(srcBytes))
+                using (Image src = Image.FromStream(inMs, false, true))
+                {
+                    if (src.Width <= 0 || src.Height <= 0) return "";
+                    int side = Math.Min(src.Width, src.Height);
+                    int sx = (src.Width - side) / 2;
+                    int sy = (src.Height - side) / 2;
+
+                    using (Bitmap thumb = new Bitmap(ThumbnailSize, ThumbnailSize, PixelFormat.Format24bppRgb))
+                    using (Graphics g = Graphics.FromImage(thumb))
+                    {
+                        g.Clear(Color.FromArgb(30, 33, 40));
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.DrawImage(
+                            src,
+                            new Rectangle(0, 0, ThumbnailSize, ThumbnailSize),
+                            new Rectangle(sx, sy, side, side),
+                            GraphicsUnit.Pixel);
+
+                        using (MemoryStream outMs = new MemoryStream())
+                        {
+                            ImageCodecInfo jpegCodec = GetJpegEncoder();
+                            if (jpegCodec != null)
+                            {
+                                using (EncoderParameters ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
+                                    thumb.Save(outMs, jpegCodec, ep);
+                                }
+                            }
+                            else
+                            {
+                                thumb.Save(outMs, ImageFormat.Jpeg);
+                            }
+                            return "data:image/jpeg;base64," + Convert.ToBase64String(outMs.ToArray());
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static ImageCodecInfo GetJpegEncoder()
+        {
+            ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < codecs.Length; i++)
+            {
+                if (codecs[i].FormatID == ImageFormat.Jpeg.Guid)
+                {
+                    return codecs[i];
+                }
+            }
+            return null;
+        }
+
+        #endregion
+
+        #region Action Tools
 
         private static string ClassifyFileType(string ext)
         {
@@ -787,22 +1037,13 @@ namespace FileActionsServer
                 try
                 {
                     Uri uri = new Uri(s);
-                    if (uri.IsFile)
-                    {
-                        s = uri.LocalPath;
-                    }
-                    else
-                    {
-                        s = Uri.UnescapeDataString(s.Substring(7));
-                    }
+                    if (uri.IsFile) s = uri.LocalPath;
+                    else s = Uri.UnescapeDataString(s.Substring(7));
                 }
                 catch
                 {
                     s = Uri.UnescapeDataString(s.Substring(7));
-                    if (s.StartsWith("/") && s.Length > 2 && s[2] == ':')
-                    {
-                        s = s.Substring(1);
-                    }
+                    if (s.StartsWith("/") && s.Length > 2 && s[2] == ':') s = s.Substring(1);
                 }
             }
 
@@ -907,7 +1148,6 @@ namespace FileActionsServer
 
             try
             {
-                // CRITICAL: Do NOT wrap fullPath in outer quotes for rundll32 OpenAs_RunDLL!
                 ProcessStartInfo psi = new ProcessStartInfo("rundll32.exe", "shell32.dll,OpenAs_RunDLL " + fullPath);
                 psi.UseShellExecute = true;
                 Process.Start(psi);
@@ -930,9 +1170,7 @@ namespace FileActionsServer
 
             try
             {
-                string explorerArgs = isDir
-                    ? "\"" + fullPath + "\""
-                    : "/select,\"" + fullPath + "\"";
+                string explorerArgs = isDir ? "\"" + fullPath + "\"" : "/select,\"" + fullPath + "\"";
                 ProcessStartInfo psi = new ProcessStartInfo("explorer.exe", explorerArgs);
                 psi.UseShellExecute = true;
                 Process.Start(psi);
@@ -941,6 +1179,64 @@ namespace FileActionsServer
             catch (Exception ex)
             {
                 return ActionResponse(false, "打开资源管理器失败：" + ex.Message, null);
+            }
+        }
+
+        private static string FindWindowsTerminal()
+        {
+            string localWt = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft", "WindowsApps", "wt.exe");
+            if (File.Exists(localWt)) return localWt;
+
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            string[] dirs = pathEnv.Split(Path.PathSeparator);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string d = dirs[i].Trim();
+                if (d.Length == 0) continue;
+                try
+                {
+                    string candidate = Path.Combine(d, "wt.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch
+                {
+                }
+            }
+            return null;
+        }
+
+        private static Dictionary<string, object> ToolOpenTerminal(Dictionary<string, object> args)
+        {
+            string fullPath = NormalizePath(GetString(args, "path"));
+            bool isDir;
+            if (!PathExists(fullPath, out isDir))
+            {
+                return ActionResponse(false, "找不到文件或目录：" + (fullPath ?? ""), null);
+            }
+
+            string targetDir = isDir ? fullPath : (Path.GetDirectoryName(fullPath) ?? fullPath);
+            try
+            {
+                string wt = FindWindowsTerminal();
+                if (!string.IsNullOrEmpty(wt))
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(wt, "-d \"" + targetDir.TrimEnd('\\') + "\"");
+                    psi.UseShellExecute = true;
+                    Process.Start(psi);
+                    return ActionResponse(true, "已在 Windows Terminal 中打开", null);
+                }
+
+                string escaped = targetDir.Replace("'", "''");
+                ProcessStartInfo ps = new ProcessStartInfo("powershell.exe", "-NoExit -Command \"Set-Location -LiteralPath '" + escaped + "'\"");
+                ps.UseShellExecute = true;
+                Process.Start(ps);
+                return ActionResponse(true, "已在 PowerShell 中打开", null);
+            }
+            catch (Exception ex)
+            {
+                return ActionResponse(false, "打开终端失败：" + ex.Message, null);
             }
         }
 
@@ -1022,10 +1318,7 @@ namespace FileActionsServer
                 return ActionResponse(false, "另存为失败：" + threadEx.Message, null);
             }
 
-            Dictionary<string, object> extra = new Dictionary<string, object>();
-            extra["cancelled"] = cancelled;
-            extra["savedPath"] = savedPath ?? string.Empty;
-            return ActionResponse(ok, message, extra);
+            return ActionResponse(ok, message, DictOf("cancelled", cancelled, "savedPath", savedPath ?? string.Empty));
         }
 
         private static Dictionary<string, object> ToolCopyPath(Dictionary<string, object> args)
@@ -1050,45 +1343,6 @@ namespace FileActionsServer
             }
 
             return ActionResponse(true, "已复制路径到剪贴板", null);
-        }
-
-        private static Dictionary<string, object> ToolShowContextMenu(Dictionary<string, object> args)
-        {
-            string rawPath = GetString(args, "path");
-            string theme = GetString(args, "theme");
-            bool isDark = !string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase);
-
-            Dictionary<string, object> info = DescribePath(rawPath, null, null);
-            bool exists = GetBool(info, "exists");
-            bool isDir = GetBool(info, "isDirectory");
-            bool isTextCopyable = GetBool(info, "isTextCopyable");
-
-            string action = NativeFileMenu.ShowMenu(isDark, isDir, exists, isTextCopyable);
-            if (string.IsNullOrEmpty(action))
-            {
-                return ActionResponse(true, "", DictOf("cancelled", true, "action", "none"));
-            }
-
-            if (action == "preview")
-            {
-                return ActionResponse(true, "", DictOf("cancelled", false, "action", "preview"));
-            }
-
-            Dictionary<string, object> result = null;
-            if (action == "open_default") result = ToolOpenDefault(args);
-            else if (action == "open_with") result = ToolOpenWith(args);
-            else if (action == "save_as") result = ToolSaveAs(args);
-            else if (action == "copy_path") result = ToolCopyPath(args);
-            else if (action == "copy_content") result = ToolCopyContent(args);
-            else if (action == "reveal") result = ToolRevealInExplorer(args);
-            else return ActionResponse(false, "未知操作：" + action, DictOf("action", action));
-
-            if (result != null && result.ContainsKey("structuredContent"))
-            {
-                Dictionary<string, object> sc = result["structuredContent"] as Dictionary<string, object>;
-                if (sc != null) sc["action"] = action;
-            }
-            return result;
         }
 
         private static Dictionary<string, object> ToolCopyContent(Dictionary<string, object> args)
@@ -1118,10 +1372,7 @@ namespace FileActionsServer
                     {
                         return ActionResponse(false, "复制内容失败：" + textEx.Message, null);
                     }
-
-                    Dictionary<string, object> extra = new Dictionary<string, object>();
-                    extra["mode"] = "text";
-                    return ActionResponse(true, "已复制文件内容到剪贴板", extra);
+                    return ActionResponse(true, "已复制文件内容到剪贴板", DictOf("mode", "text"));
                 }
             }
 
@@ -1138,10 +1389,93 @@ namespace FileActionsServer
             {
                 return ActionResponse(false, "复制文件失败：" + dropEx.Message, null);
             }
+            return ActionResponse(true, "已复制文件对象，可 Ctrl+V 粘贴到微信或文件夹", DictOf("mode", "file"));
+        }
 
-            Dictionary<string, object> fileExtra = new Dictionary<string, object>();
-            fileExtra["mode"] = "file";
-            return ActionResponse(true, "已复制文件对象，可直接 Ctrl+V 粘贴到微信或文件夹", fileExtra);
+        private static Dictionary<string, object> ToolCopyAllFiles(Dictionary<string, object> args)
+        {
+            StringCollection list = new StringCollection();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            object pathsObj;
+            if (args.TryGetValue("paths", out pathsObj) && pathsObj is IEnumerable && !(pathsObj is string))
+            {
+                foreach (object raw in (IEnumerable)pathsObj)
+                {
+                    string p = NormalizePath(raw != null ? raw.ToString() : null);
+                    bool isDir;
+                    if (!string.IsNullOrEmpty(p) && PathExists(p, out isDir) && !isDir && !seen.Contains(p))
+                    {
+                        seen.Add(p);
+                        list.Add(p);
+                    }
+                }
+            }
+
+            if (list.Count == 0)
+            {
+                return ActionResponse(false, "没有可复制的有效文件", DictOf("count", 0));
+            }
+
+            Exception dropEx = RunOnSta(delegate
+            {
+                WithClipboardRetry(delegate
+                {
+                    Clipboard.SetFileDropList(list);
+                });
+            });
+            if (dropEx != null)
+            {
+                return ActionResponse(false, "批量复制失败：" + dropEx.Message, DictOf("count", 0));
+            }
+
+            return ActionResponse(
+                true,
+                "已复制 " + list.Count + " 个文件，可 Ctrl+V 一次全发微信/文件夹",
+                DictOf("count", list.Count));
+        }
+
+        private static Dictionary<string, object> ToolShowContextMenu(Dictionary<string, object> args)
+        {
+            string rawPath = GetString(args, "path");
+            string theme = GetString(args, "theme");
+            bool isDark = !string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase);
+
+            Dictionary<string, object> info = DescribePath(rawPath, null, null, false);
+            bool exists = GetBool(info, "exists");
+            bool isDir = GetBool(info, "isDirectory");
+            bool isTextCopyable = GetBool(info, "isTextCopyable");
+            string name = GetString(info, "name") ?? "";
+            string sizeText = GetString(info, "sizeText") ?? "";
+            string headerText = string.IsNullOrEmpty(sizeText) ? name : (name + " · " + sizeText);
+
+            string action = NativeFileMenu.ShowMenu(isDark, isDir, exists, isTextCopyable, headerText);
+            if (string.IsNullOrEmpty(action))
+            {
+                return ActionResponse(true, "", DictOf("cancelled", true, "action", "none"));
+            }
+
+            if (action == "preview")
+            {
+                return ActionResponse(true, "", DictOf("cancelled", false, "action", "preview"));
+            }
+
+            Dictionary<string, object> result = null;
+            if (action == "open_default") result = ToolOpenDefault(args);
+            else if (action == "open_with") result = ToolOpenWith(args);
+            else if (action == "save_as") result = ToolSaveAs(args);
+            else if (action == "copy_path") result = ToolCopyPath(args);
+            else if (action == "copy_content") result = ToolCopyContent(args);
+            else if (action == "reveal") result = ToolRevealInExplorer(args);
+            else if (action == "open_terminal") result = ToolOpenTerminal(args);
+            else return ActionResponse(false, "未知操作：" + action, DictOf("action", action));
+
+            if (result != null && result.ContainsKey("structuredContent"))
+            {
+                Dictionary<string, object> sc = result["structuredContent"] as Dictionary<string, object>;
+                if (sc != null) sc["action"] = action;
+            }
+            return result;
         }
 
         private static string ReadTextSmart(string fullPath)
@@ -1246,5 +1580,7 @@ namespace FileActionsServer
             if (!dict.TryGetValue(key, out val) || val == null) return null;
             return val as Dictionary<string, object>;
         }
+
+        #endregion
     }
 }

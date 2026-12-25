@@ -83,7 +83,7 @@ Stage-Plugin $localInstall
 Write-Output "Installed: $localInstall"
 
 Write-Output "=== 4. Create Shareable ZIP Bundle ==="
-$pkgName = 'FileActionsPlugin-v1.1.1'
+$pkgName = 'FileActionsPlugin-v1.2.0'
 $distRoot = Join-Path $root 'dist'
 $stageRoot = Join-Path $distRoot $pkgName
 $stagePluginDir = Join-Path $stageRoot 'file-actions'
@@ -149,12 +149,13 @@ pause
 [System.IO.File]::WriteAllText((Join-Path $stageRoot '卸载.bat'), $uninstallBat.Replace("`n", "`r`n"), $utf8NoBom)
 
 $readmeTxt = @"
-File Actions v1.1.1 — Antigravity 对话文件操作卡片插件 (Windows 10/11)
+File Actions v1.2.0 — Antigravity 对话文件操作卡片插件 (Windows 10/11)
 
 特点：
 - 零依赖：无需安装 Node.js / Python，使用系统自带 .NET Framework 4.8 运行
-- 类 Codex 体验：左键直接用默认程序打开，右键或点「...」弹出 Windows 11 原生圆角悬浮菜单（浮在窗口最顶层，绝不顶动下方文字！）：
-  打开文件 / 内置预览 / 打开方式 / 另存为 / 复制路径 / 复制文件内容(或文件对象) / 在资源管理器中打开
+- 图片实时缩略图 + 一键「复制全部」（一次 Ctrl+V 全发微信/QQ/文件夹）
+- 顶栏「打开目录」「刷新」+ 右侧边栏「File Actions 历史」搜索面板
+- 原生 Win11 DWM 圆角悬浮右键菜单（0 像素顶动正文，含文件头与「在终端中打开目录」）
 
 安装方法：
 1. 先把本压缩包完整解压到一个文件夹

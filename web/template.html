@@ -10,10 +10,16 @@
 </head>
 <body>
   <div id="root" class="fa-root">
-    <div class="fa-card">
+    <div id="fa-card" class="fa-card">
       <div class="fa-header">
-        <span id="fa-title" class="fa-title">文件操作</span>
-        <span id="fa-status" class="fa-hint">左键打开 · 右键更多</span>
+        <div class="fa-header-left">
+          <span id="fa-title" class="fa-title">文件操作</span>
+          <span id="fa-status" class="fa-hint">左键打开 · 右键更多</span>
+        </div>
+        <div id="fa-header-actions" class="fa-header-actions"></div>
+      </div>
+      <div id="fa-search-bar" class="fa-search-bar hidden">
+        <input id="fa-search" type="text" class="fa-search-input" placeholder="搜索文件名、扩展名或路径..." />
       </div>
       <div id="fa-list" class="fa-list">
         <div class="fa-empty">正在加载文件信息...</div>

@@ -1,14 +1,14 @@
 {
   "name": "file-actions",
   "displayName": "File Actions",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/BWJH520/antigravity-file-actions",
   "repository": "https://github.com/BWJH520/antigravity-file-actions",
-  "description": "在对话中渲染类似 Codex 的文件操作卡片：一键默认程序打开、侧边栏预览、打开方式、另存为、复制路径/内容、资源管理器定位，支持原生 Win11 圆角悬浮右键菜单。",
+  "description": "类 Codex 文件操作卡片：支持图片缩略图、多文件一键复制发送微信、侧栏历史面板、原生 Win11 圆角悬浮右键菜单（含终端打开），零依赖离线运行。",
   "suggestedPrompts": [
     "给刚才生成的表格和文档显示文件操作卡片",
-    "列出当前工作区最近修改的文件并显示操作卡片",
-    "把某个本地文件做成可右键操作的文件卡片"
+    "打开 File Actions 最近文件历史面板",
+    "列出当前工作区最近修改的文件并显示操作卡片"
   ]
 }
